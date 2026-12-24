@@ -26,7 +26,7 @@
 <div class="rounds" id="rounds"></div>
 <div class="layout">
 <section class="panel"><div class="panel-head"><h2>대상자 등록</h2><div class="actions"><button id="sample">가상 테스트 엑셀 ↓</button><button id="template">엑셀 양식 ↓</button></div></div>
-<label class="drop" id="drop" for="file"><div class="fileicon">▤</div><strong id="fileLabel">추천인 코드 엑셀 파일 선택</strong><span class="hint">.xlsx 또는 .csv · 드래그 앤 드롭 지원</span><input id="file" type="file" accept=".xlsx,.csv"></label>
+<label class="drop" id="drop" for="file"><div class="fileicon">▤</div><strong id="fileLabel">추천인 코드 엑셀 파일 선택</strong><span class="hint">.xlsx · .csv · HTML 엑셀(.html/.htm/.xls) · 드래그 앤 드롭</span><input id="file" type="file" accept=".xlsx,.csv,.html,.htm,.xls"></label>
 <div id="loadSettings" class="hidden"><div class="settings"><div class="field"><label for="sheet">시트</label><select id="sheet"></select></div><div class="field"><label for="column">추천인 코드 열</label><select id="column"></select></div></div><label class="check"><input id="headerRow" type="checkbox" checked> 첫 행은 제목이므로 제외</label><p class="hint preview" id="preview"></p></div>
 <div class="stats"><div class="stat"><span>등록 코드 (빈 셀 제외)</span><strong id="raw">0</strong></div><div class="stat"><span>중복 제거 건수</span><strong id="dup">0</strong></div><div class="stat"><span>당월 기존 당첨 제외</span><strong id="excluded">0</strong></div><div class="stat em"><span>최종 추첨 대상</span><strong id="eligible">0</strong></div></div>
 <p class="hint" style="margin-top:13px">추천인 코드는 앞뒤 공백만 제거하고 대소문자를 구분합니다. 00123 같은 코드는 엑셀에서 텍스트 형식으로 저장하세요.</p>
@@ -133,8 +133,58 @@ async function parseXlsx(buffer){const get=await unzip(buffer), wb=xml(await get
 let formats=[],custom=new Map();const styleRel=tags(rel,"Relationship").find(r=>r.getAttribute("Type")?.endsWith("/styles"));if(styleRel){const target=styleRel.getAttribute("Target"),s=xml(await get(normalizePath(target.startsWith("/")?target:"xl/"+target)));custom=new Map(tags(s,"numFmt").map(n=>[n.getAttribute("numFmtId"),n.getAttribute("formatCode")]));const xfs=first(s,"cellXfs");if(xfs)formats=Array.from(xfs.children).map(n=>custom.get(n.getAttribute("numFmtId"))||"")}
 const output=[];for(const sh of tags(wb,"sheet")){const rid=sh.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships","id")||sh.getAttribute("r:id")||Array.from(sh.attributes).find(a=>a.localName==="id")?.value;const target=targets.get(rid);if(!target)continue;const doc=xml(await get(normalizePath(target.startsWith("/")?target:"xl/"+target)));const rows=[];let max=0;for(const row of tags(doc,"row")){const cells=[];let pos=0;for(const c of tags(row,"c")){const idx=c.hasAttribute("r")?colIndex(c.getAttribute("r")):pos;pos=idx+1;assert(idx>=0&&idx<16384,"잘못된 엑셀 열입니다.");const t=c.getAttribute("t"),v=first(c,"v")?.textContent??"";let val=t==="s"?shared[Number(v)]??"":t==="inlineStr"?rich(c):t==="e"?"":v;if((!t||t==="n")&&/^\d+$/.test(val)){const f=formats[Number(c.getAttribute("s")||0)]||"";if(/^0+$/.test(f))val=val.padStart(f.length,"0")}if(val!==""){cells[idx]=val;max=Math.max(max,idx+1)}}if(cells.length)rows.push(cells)}output.push({name:sh.getAttribute("name")||"시트",rows,max})}assert(output.length,"읽을 수 있는 워크시트가 없습니다.");return output}
 function parseCSV(s){s=s.replace(/^\uFEFF/,"");let sep=",",firstLine=s.split(/\r?\n/)[0];if(!firstLine.includes(",")&&firstLine.includes("\t"))sep="\t";else if(!firstLine.includes(",")&&firstLine.includes(";"))sep=";";const rows=[];let row=[],cell="",quoted=false;for(let i=0;i<s.length;i++){const c=s[i];if(quoted){if(c==='"'){if(s[i+1]==='"'){cell+='"';i++}else quoted=false}else cell+=c}else if(c==='"'&&!cell){quoted=true}else if(c===sep){row.push(cell);cell=""}else if(c==="\r"||c==="\n"){if(c==="\r"&&s[i+1]==="\n")i++;row.push(cell);if(row.some(x=>x!==""))rows.push(row);row=[];cell=""}else cell+=c}assert(!quoted,"CSV 따옴표 형식이 올바르지 않습니다.");row.push(cell);if(row.some(x=>x!==""))rows.push(row);return [{name:"CSV",rows,max:rows.reduce((n,r)=>Math.max(n,r.length),0)}]}
+function decodeTableText(buffer){
+ const b=new Uint8Array(buffer);
+ if(b[0]===255&&b[1]===254)return new TextDecoder("utf-16le").decode(b);
+ if(b[0]===254&&b[1]===255)return new TextDecoder("utf-16be").decode(b);
+ if(b[0]===239&&b[1]===187&&b[2]===191)return dec.decode(b);
+ if(b.length>8&&b[1]===0&&b[3]===0)return new TextDecoder("utf-16le").decode(b);
+ if(b.length>8&&b[0]===0&&b[2]===0)return new TextDecoder("utf-16be").decode(b);
+ const head=new TextDecoder("windows-1252").decode(b.slice(0,8192));
+ if(/charset\s*=\s*["']?\s*(?:euc[-_]?kr|cp949|ks_c_5601-1987|windows-949)/i.test(head))return new TextDecoder("euc-kr").decode(b);
+ let text=dec.decode(b);if(text.includes("\uFFFD"))text=new TextDecoder("euc-kr").decode(b);
+ return text;
+}
+function parseHtmlTable(text){
+ // The template stays detached and inert; only text in table cells is extracted.
+ const template=document.createElement("template");template.innerHTML=text;
+ for(const el of template.content.querySelectorAll("script,style,iframe,object,embed,link,meta,base,svg,math"))el.remove();
+ const output=[];
+ for(const table of template.content.querySelectorAll("table")){
+  if(table.querySelector("table"))continue;
+  const rows=[];let max=0;const pending=new Map();
+  for(const tr of table.rows){
+   const cells=[];let col=0;const nextPending=new Map();
+   for(const [i,n] of pending)if(n>1)nextPending.set(i,n-1);
+   for(const td of tr.cells){
+    while(pending.has(col))col++;
+    const wide=Math.min(td.colSpan||1,16384),high=Math.min(td.rowSpan||1,1000000);
+    assert(col+wide<=16384,"HTML 표의 열이 너무 많습니다.");
+    const val=td.textContent.replace(/\u00a0/g," ").trim();
+    cells[col]=val;
+    for(let i=0;i<wide;i++){if(high>1)nextPending.set(col+i,high-1)}
+    col+=wide;
+   }
+   pending.clear();for(const [i,n] of nextPending)pending.set(i,n);
+   max=Math.max(max,col);
+   if(cells.some(v=>v!==""))rows.push(cells);
+  }
+  if(rows.length&&max)output.push({name:"HTML 표 "+(output.length+1),rows,max});
+ }
+ assert(output.length,"HTML 파일에서 읽을 수 있는 표를 찾지 못했습니다. 엑셀에서 .xlsx로 다시 저장해 주세요.");
+ return output;
+}
+async function readCandidateFile(buffer,name){
+ const b=new Uint8Array(buffer);
+ if(b[0]===0x50&&b[1]===0x4b&&b[2]===0x03&&b[3]===0x04)return parseXlsx(buffer);
+ if(b[0]===0xd0&&b[1]===0xcf&&b[2]===0x11&&b[3]===0xe0)throw Error("구형 바이너리 .xls는 지원하지 않습니다. .xlsx로 다시 저장하세요.");
+ const text=decodeTableText(buffer);
+ if(/<table(?:\s|>)/i.test(text)||/<!doctype\s+html\b|<html(?:\s|>)/i.test(text)||/\.(html?|xls)$/i.test(name))return parseHtmlTable(text);
+ if(/\.csv$/i.test(name))return parseCSV(text);
+ throw Error("파일 내용을 인식할 수 없습니다. .xlsx, .csv 또는 HTML 표 형식으로 저장하세요.");
+}
 let uploadSequence=0;
-async function upload(f){if(!f||busy||!storageOK)return;clearUpload();const seq=uploadSequence;hideMsg();try{assert(/\.(xlsx|csv)$/i.test(f.name),"지원 형식은 .xlsx 또는 .csv입니다. .xls는 .xlsx로 다시 저장하세요.");assert(f.size<=50*1024*1024,"파일 크기는 50MB 이하로 등록하세요.");$("fileLabel").textContent="파일 읽는 중…";const buf=await f.arrayBuffer();let data;if(/\.xlsx$/i.test(f.name))data=await parseXlsx(buf);else {let text=dec.decode(buf);if(text.includes("\uFFFD"))text=new TextDecoder("euc-kr").decode(buf);data=parseCSV(text)}if(seq!==uploadSequence)return;assert(data.some(t=>t.rows.length),"파일에 데이터가 없습니다.");tables=data;currentFile=f.name;$("fileLabel").textContent=f.name;selectOptions($("sheet"),tables.map((t,i)=>[String(i),t.name+" ("+num(t.rows.length)+"행)"]));$("loadSettings").classList.remove("hidden");chooseColumn(true);if(mode==="live"&&eligible.some(c=>/^TEST-\d{5}$/.test(c)))msg("가상 테스트 코드가 포함되어 실제 운영에서는 추첨할 수 없습니다. 테스트 모드를 선택하세요.","error");else msg("파일 등록 완료. 코드 열과 첫 행 제목 여부를 확인하세요.","success")}catch(e){if(seq!==uploadSequence)return;clearUpload();fail(e)}}
+async function upload(f){if(!f||busy||!storageOK)return;clearUpload();const seq=uploadSequence;hideMsg();try{assert(/\.(xlsx|csv|html?|xls)$/i.test(f.name),"지원 형식은 .xlsx, .csv, .html, .htm 또는 HTML 형식의 .xls입니다.");assert(f.size<=50*1024*1024,"파일 크기는 50MB 이하로 등록하세요.");$("fileLabel").textContent="파일 읽는 중…";const buf=await f.arrayBuffer();const data=await readCandidateFile(buf,f.name);if(seq!==uploadSequence)return;assert(data.some(t=>t.rows.length),"파일에 데이터가 없습니다.");tables=data;currentFile=f.name;$("fileLabel").textContent=f.name;selectOptions($("sheet"),tables.map((t,i)=>[String(i),t.name+" ("+num(t.rows.length)+"행)"]));const preferred=tables.findIndex(t=>(t.rows[0]||[]).some(x=>/추천인\s*코드|추천\s*코드|referral.?code|referrer.?code|^code$|^코드$/i.test(String(x).trim())));if(preferred>=0)$("sheet").value=String(preferred);$("loadSettings").classList.remove("hidden");chooseColumn(true);if(mode==="live"&&eligible.some(c=>/^TEST-\d{5}$/.test(c)))msg("가상 테스트 코드가 포함되어 실제 운영에서는 추첨할 수 없습니다. 테스트 모드를 선택하세요.","error");else msg("파일 등록 완료. 코드 열과 첫 행 제목 여부를 확인하세요.","success")}catch(e){if(seq!==uploadSequence)return;clearUpload();fail(e)}}
 function chooseColumn(auto=false){const table=tables[Number($("sheet").value)];if(!table)return;const row=table.rows[0]||[],opts=[];for(let i=0;i<table.max;i++){const sample=String(row[i]??"").slice(0,60);opts.push([String(i),colName(i)+"열"+(sample?" · "+sample:"")])}selectOptions($("column"),opts);if(auto){const i=row.findIndex(x=>/추천인\s*코드|추천\s*코드|referral.?code|referrer.?code|^code$|^코드$/i.test(String(x).trim()));if(i>=0){$("column").value=String(i);$("headerRow").checked=true}else {$("headerRow").checked=false}}recalc()}
 $("file").onchange=e=>upload(e.target.files[0]);$("sheet").onchange=()=>chooseColumn(true);$("column").onchange=recalc;$("headerRow").onchange=recalc;$("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};$("drop").ondragleave=()=>$("drop").classList.remove("over");$("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");upload(e.dataTransfer.files[0])};
 const crcTable=Array.from({length:256},(_,i)=>{let n=i;for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0});
